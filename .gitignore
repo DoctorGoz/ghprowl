@@ -1,0 +1,13 @@
+# Per-target OPERATOR data — NEVER commit (scope, markers, ntfy topics, ledgers, cloned
+# repos, alerts, logs, URGENT files). Only the generic _template ships with the tool.
+/targets/*
+!/targets/_template/
+!/targets/_template/**
+
+# Runtime / editor / OS cruft
+*.log
+*.swp
+*~
+.DS_Store
+__pycache__/
+*.pyc

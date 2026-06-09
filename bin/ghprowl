@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# ghprowl — multi-target public-GitHub credential watcher (GitHub Prowler).
+# Thin dispatcher: loads a target's config and runs the generic engine in lib/.
+set -uo pipefail
+export GP_ROOT="${GP_ROOT:-$HOME/.ghprowl}"
+LIB="$GP_ROOT/lib"
+
+usage(){ cat <<EOF
+ghprowl — GitHub Prowler (multi-target leaked-credential watcher)
+
+  ghprowl setup <handle>      onboard a target: scope -> markers -> fit-check -> draft config
+  ghprowl rank <target>       (re)rank markers by global rarity (rarest-first)
+  ghprowl discover <target>   widen the watch net (tiered: deep clone vs light track)
+  ghprowl sweep <target> [N]  light-sweep promotion pass (light -> deep on signal)
+  ghprowl watch <target>      detection: clone+gitleaks the deep set, alert on LIVE token
+  ghprowl status [target]     dashboard (all targets if none given)
+  ghprowl topics [target]     list ntfy topics; 'topics qr <t>' = scannable QR; 'topics test <t>' = ping
+  ghprowl list                list configured targets
+
+  watch/discover/sweep accept --all instead of a <target> to run every configured target (cron use).
+Targets live in $GP_ROOT/targets/<handle>/ (config.env + per-target state).
+EOF
+}
+
+load(){ # set GP_TARGET/GP_DIR and source config
+  local t="${1:-}"
+  [[ -z "$t" ]] && { echo "ghprowl: target required" >&2; exit 2; }
+  export GP_TARGET="$t" GP_DIR="$GP_ROOT/targets/$t"
+  [[ -f "$GP_DIR/config.env" ]] || { echo "ghprowl: no such target '$t' (run: ghprowl setup $t)" >&2; exit 2; }
+  set -a; . "$GP_DIR/config.env"; set +a
+}
+need(){ [[ -f "$LIB/$1" ]] || { echo "ghprowl: '$2' not yet available ($LIB/$1 missing)" >&2; exit 3; }; }
+
+run_all(){ # run a lib script across EVERY configured target — the cron entrypoint for watch/discover/sweep.
+  local script="$1" label="$2"; shift 2; need "$script" "$label"; local rc=0 b
+  for d in "$GP_ROOT"/targets/*/; do
+    b=$(basename "$d"); [[ "$b" == _* ]] && continue
+    [[ -f "$d/config.env" ]] || continue
+    ( export GP_TARGET="$b" GP_DIR="$d"; set -a; . "$d/config.env"; set +a; bash "$LIB/$script" "$@" ) || rc=$?
+  done
+  return "$rc"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  setup)        need setup.sh setup;        exec bash "$LIB/setup.sh" "${1:-}" ;;
+  rank)         load "${1:-}"; need rank-markers.sh rank; exec bash "$LIB/rank-markers.sh" ;;
+  discover)     if [[ "${1:-}" == --all ]]; then run_all discover.sh discover; exit $?; fi
+                load "${1:-}"; need discover.sh discover; exec bash "$LIB/discover.sh" ;;
+  sweep)        if [[ "${1:-}" == --all ]]; then run_all light-sweep.sh sweep "${2:-15}"; exit $?; fi
+                load "${1:-}"; need light-sweep.sh sweep;  exec bash "$LIB/light-sweep.sh" "${2:-15}" ;;
+  watch)        if [[ "${1:-}" == --all ]]; then run_all watch.sh watch; exit $?; fi
+                load "${1:-}"; need watch.sh watch;        exec bash "$LIB/watch.sh" ;;
+  status)       need status.sh status;      exec bash "$LIB/status.sh" "${1:-}" ;;
+  topics)
+    # list ntfy alert topics per target (the subscribe keys), or send a one-off confirmation ping.
+    # 'topics test <handle>' fires a harmless push so you can verify a subscription end-to-end.
+    if [[ "${1:-}" == test ]]; then
+      load "${2:-}"
+      [[ -z "${GP_NTFY_TOPIC:-}" || "$GP_NTFY_TOPIC" == CHANGEME* ]] && \
+        { echo "ghprowl: no ntfy topic set for '$GP_TARGET'" >&2; exit 1; }
+      curl -s -m 10 -H "Title: ghprowl[$GP_TARGET]: test ping" -H "Priority: default" \
+           -H "Tags: white_check_mark" \
+           -d "ghprowl alerting for '$GP_TARGET' is live. Test ping only — no finding." \
+           "https://ntfy.sh/$GP_NTFY_TOPIC" >/dev/null \
+        && echo "sent test ping -> ntfy.sh/$GP_NTFY_TOPIC  ($GP_TARGET)" \
+        || { echo "ghprowl: test ping failed" >&2; exit 1; }
+    elif [[ "${1:-}" == qr ]]; then
+      # render the subscribe URL as a terminal QR so you can scan it with your phone (no typing).
+      load "${2:-}"
+      [[ -z "${GP_NTFY_TOPIC:-}" || "$GP_NTFY_TOPIC" == CHANGEME* ]] && \
+        { echo "ghprowl: no ntfy topic set for '$GP_TARGET'" >&2; exit 1; }
+      url="https://ntfy.sh/$GP_NTFY_TOPIC"; echo "scan to subscribe:  $url"
+      if command -v qrencode >/dev/null; then qrencode -t ANSIUTF8 "$url"
+      elif python3 -c 'import qrcode' 2>/dev/null; then
+        python3 -c 'import sys,qrcode; q=qrcode.QRCode(border=1); q.add_data(sys.argv[1]); q.make(); q.print_ascii(invert=True)' "$url"
+      else echo "(for a scannable QR:  sudo dnf install -y qrencode   — or: pip install qrcode)"; fi
+    else
+      printf '%-24s %-38s %s\n' TARGET NTFY_TOPIC SUBSCRIBE_URL
+      for d in "$GP_ROOT"/targets/*/; do
+        b=$(basename "$d"); [[ "$b" == _* ]] && continue
+        [[ -f "$d/config.env" ]] || continue
+        [[ -n "${1:-}" && "$b" != "$1" ]] && continue
+        t=$(sed -n 's/^GP_NTFY_TOPIC="\(.*\)"$/\1/p' "$d/config.env")
+        printf '%-24s %-38s %s\n' "$b" "${t:-<unset>}" "https://ntfy.sh/${t:-<unset>}"
+      done
+    fi ;;
+  list)         ls -1 "$GP_ROOT/targets" 2>/dev/null | grep -vE '^_' || true ;;
+  ""|-h|--help) usage ;;
+  *)            echo "ghprowl: unknown command '$cmd'" >&2; usage; exit 2 ;;
+esac
