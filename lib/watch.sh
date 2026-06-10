@@ -28,11 +28,33 @@ if [[ -f "$EXTRA" ]]; then
   while read -r acct; do
     [[ -z "$acct" || "$acct" == \#* ]] && continue
     if [[ "$acct" == */* ]]; then ALL+=("$acct")
-    else while read -r r; do [[ -n "$r" ]] && ALL+=("$r"); done < <(
-           gh repo list "$acct" --limit 300 --no-archived --visibility public --json nameWithOwner -q '.[].nameWithOwner' 2>/dev/null); fi
+    else
+      # Account entries: only clone repos that match markers — NOT the entire account.
+      # One developer with a target-related repo shouldn't pull in 50 unrelated ones.
+      # Falls back to cloning all if no markers are defined (bare-minimum setup).
+      _markers=$(marker_list 2>/dev/null)
+      if [[ -z "$_markers" ]]; then
+        while read -r r; do [[ -n "$r" ]] && ALL+=("$r"); done < <(
+          gh repo list "$acct" --limit 300 --no-archived --visibility public --json nameWithOwner -q '.[].nameWithOwner' 2>/dev/null)
+      else
+        while read -r r; do [[ -n "$r" ]] && ALL+=("$r"); done < <(
+          gh repo list "$acct" --limit 300 --no-archived --visibility public --json nameWithOwner,name,description -q '.[] | .nameWithOwner + "\t" + .name + "\t" + (.description // "")' 2>/dev/null \
+          | while IFS=$'\t' read -r nwo name desc; do
+              if matches_marker "$name $desc"; then echo "$nwo"; else log "watch: skip $nwo (no marker match in account $acct)"; fi
+            done)
+      fi
+    fi
   done < "$EXTRA"
 fi
 [[ ${#ALL[@]} -eq 0 ]] && { log "watch: no repos resolved"; exit 1; }
+
+# Safety cap: prevent unbounded clone growth per target (unattended cron).
+# Override per target with GP_MAX_DEEP_REPOS; 0 disables the cap.
+: "${GP_MAX_DEEP_REPOS:=200}"
+if [[ "$GP_MAX_DEEP_REPOS" -gt 0 && ${#ALL[@]} -gt $GP_MAX_DEEP_REPOS ]]; then
+  log "watch: capping deep repos at $GP_MAX_DEEP_REPOS (was ${#ALL[@]}); raise GP_MAX_DEEP_REPOS or prune extra-accounts.txt"
+  ALL=("${ALL[@]:0:$GP_MAX_DEEP_REPOS}")
+fi
 
 run_hits=0; bigskip=0
 emit(){ local tag="$1" repo="$2" sha="$3" url="$4" detail="$5"; run_hits=$((run_hits+1))
@@ -60,6 +82,17 @@ for nwo in "${ALL[@]}"; do
       printf '%s\t%sMB\t%s\n' "$nwo" "$((szkb/1024))" "$(ts)" >> "$SKIPPED"; bigskip=$((bigskip+1)); continue
     fi
     git clone -q "https://github.com/$nwo.git" "$dir" 2>/dev/null || { log "watch: clone fail $nwo"; continue; }; baseline=1
+    # Post-clone disk guard: GitHub's reported '.size' is git-compressed and undercounts
+    # repos that expand hugely on checkout (datasets, vendored blobs). Re-check ACTUAL
+    # working-tree size and drop the clone if it blew past the cap — this is the hard
+    # disk ceiling the pre-clone .size check can't enforce. force-big.txt overrides.
+    if ! grep -qxF "$nwo" "$FORCE" 2>/dev/null; then
+      diskmb=$(du -sm "$dir" 2>/dev/null | cut -f1); [[ "$diskmb" =~ ^[0-9]+$ ]] || diskmb=0
+      if [[ "$diskmb" -gt $GP_MAX_REPO_MB ]]; then
+        log "watch: SKIP $nwo (checkout ${diskmb} MB > ${GP_MAX_REPO_MB} MB cap post-clone; override via force-big.txt)"
+        printf '%s\t%sMB\t%s\n' "$nwo" "$diskmb" "$(ts)" >> "$SKIPPED"; rm -rf "$dir"; bigskip=$((bigskip+1)); continue
+      fi
+    fi
   else
     git -C "$dir" fetch -q --all --prune 2>/dev/null || { log "watch: fetch fail $nwo"; continue; }; baseline=0
   fi

@@ -88,7 +88,12 @@ while read -r login; do
   ledger_has "$login" && continue
   [[ $swept -ge $GP_NAMESWEEP_CAP ]] && break
   IFS=$'\t' read -r total nonfork hit < <(account_scan "$login"); swept=$((swept+1))
-  if   [[ -n "$hit" ]];     then add_deep   "$login" account high "name-pattern;interest:$hit" "$total"
+  if   [[ -n "$hit" ]];     then
+    # Account has an interesting repo, but the account itself is LIGHT (tripwire).
+    # Only the specific hitting repo goes DEEP — prevents clone-bombing from accounts
+    # that have one target-related repo among dozens of unrelated ones.
+    add_light "$login" account med "name-pattern;interest:$hit" "$total"
+    add_deep "$hit" repo high "name-pattern;interest" "-"
   elif [[ "$nonfork" -gt 0 ]]; then add_ignore "$login" account none "name-pattern;squatter:original-unrelated-repos" "$total"
   else add_light "$login" account med "name-pattern" "$total"; fi
 done < <(for b in ${GP_SWEEP_KEYWORDS:-${GP_SOFT_KEYWORDS:-}}; do
