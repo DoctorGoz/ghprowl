@@ -13,6 +13,20 @@ mkdir -p "$REPOS" "$STATE" "$ALERTS"
 : "${GP_MAX_REPO_MB:=500}"          # skip repos whose GitHub-reported size exceeds this (warn, never hang)
 FORCE="$GP_DIR/force-big.txt"       # repos to clone+scan ANYWAY despite the cap (one nameWithOwner per line)
 SKIPPED="$GP_DIR/skipped-big.tsv"   # visible log of size-skipped repos (surfaced by `ghprowl status`)
+# Skip-cache: once a repo is found over the size cap, DON'T re-clone it every cycle just to
+# re-measure and re-delete it (an over-cap in-scope repo otherwise churns gigabytes of bandwidth
+# per run, forever). Honor a recent skipped-big.tsv entry; after GP_SKIP_TTL_DAYS, re-check once
+# in case the repo shrank or history was rewritten. force-big.txt always overrides.
+GP_SKIP_TTL_DAYS="${GP_SKIP_TTL_DAYS:-7}"
+recently_skipped(){ # nwo -> 0 if size-skipped within the TTL
+  local nwo="$1" last le ne
+  [[ -f "$SKIPPED" ]] || return 1
+  last=$(grep -P "^\Q$nwo\E\t" "$SKIPPED" 2>/dev/null | tail -1 | cut -f3)
+  [[ -n "$last" ]] || return 1
+  le=$(date -d "$last" +%s 2>/dev/null) || return 1
+  ne=$(date +%s)
+  (( ne - le < GP_SKIP_TTL_DAYS * 86400 ))
+}
 command -v gitleaks >/dev/null || { log "watch: FATAL gitleaks not found"; exit 1; }
 command -v gh >/dev/null || { log "watch: FATAL gh not found"; exit 1; }
 # Single-run guard: a long watch (big clone set) must not overlap the next cron tick.
@@ -55,6 +69,9 @@ if [[ "$GP_MAX_DEEP_REPOS" -gt 0 && ${#ALL[@]} -gt $GP_MAX_DEEP_REPOS ]]; then
   log "watch: capping deep repos at $GP_MAX_DEEP_REPOS (was ${#ALL[@]}); raise GP_MAX_DEEP_REPOS or prune extra-accounts.txt"
   ALL=("${ALL[@]:0:$GP_MAX_DEEP_REPOS}")
 fi
+# Record the active deep set so `ghprowl gc` can drop on-disk repos that are no longer watched
+# (org removed, cap lowered, repo deleted upstream) instead of leaving them as permanent dead weight.
+printf '%s\n' "${ALL[@]}" > "$STATE/.active-set"
 
 run_hits=0; bigskip=0
 emit(){ local tag="$1" repo="$2" sha="$3" url="$4" detail="$5"; run_hits=$((run_hits+1))
@@ -73,6 +90,10 @@ emit(){ local tag="$1" repo="$2" sha="$3" url="$4" detail="$5"; run_hits=$((run_
 for nwo in "${ALL[@]}"; do
   dir="$REPOS/${nwo//\//__}"; seenf="$STATE/${nwo//\//__}.seen"; alertedf="$STATE/${nwo//\//__}.alerted"; touch "$alertedf"
   if [[ ! -d "$dir/.git" ]]; then
+    # skip-cache: if this repo was size-skipped recently, don't re-clone it just to re-skip it.
+    if recently_skipped "$nwo" && ! grep -qxF "$nwo" "$FORCE" 2>/dev/null; then
+      log "watch: skip $nwo (size-cached < ${GP_SKIP_TTL_DAYS}d; no re-clone churn)"; bigskip=$((bigskip+1)); continue
+    fi
     # big-repo guard: a single monorepo (often an SDK-generator fixture false-positive) can wedge the
     # whole watch with a 20+ min full-history gitleaks scan. Check GitHub's reported size BEFORE the
     # expensive clone; skip + WARN if over the cap. Override a specific repo by listing it in force-big.txt.
@@ -111,8 +132,12 @@ for nwo in "${ALL[@]}"; do
     [[ -z "$h" ]] && continue
     tag=${h%%$'\t'*}; rest=${h#*$'\t'}; rule=${rest%%$'\t'*}; rest=${rest#*$'\t'}
     sha=${rest%%$'\t'*}; rest=${rest#*$'\t'}; file=${rest%%$'\t'*}; detail=${rest#*$'\t'}
-    fp=$(printf '%s' "$tag|$rule|$sha|$file|$detail" | sha1sum | cut -d' ' -f1)
-    grep -qx "$fp" "$alertedf" && continue
+    # Dedup on the SECRET (tag|sha|file|detail), not the rule name: one token matched by several
+    # marker rules is ONE finding, not N. fp_old = the previous rule-inclusive scheme, checked only
+    # so the transition doesn't re-alert anything already recorded under the old fingerprint.
+    fp=$(printf '%s' "$tag|$sha|$file|$detail" | sha1sum | cut -d' ' -f1)
+    fp_old=$(printf '%s' "$tag|$rule|$sha|$file|$detail" | sha1sum | cut -d' ' -f1)
+    { grep -qx "$fp" "$alertedf" || grep -qx "$fp_old" "$alertedf"; } && continue
     echo "$fp" >> "$alertedf"
     [[ "$baseline" == 1 && "$tag" != LIVE ]] && continue
     emit "$tag" "$nwo" "$sha" "https://github.com/$nwo/commit/$sha" "[$rule $file] $detail"

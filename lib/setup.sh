@@ -144,6 +144,10 @@ GP_NAME_PATTERNS="$namepat"
 GP_SAMPLE_GLOB="sample|quickstart|example|starter|demo"
 GP_NTFY_TOPIC="$ntfy"
 GP_MARKER_BUDGET=8
+# Disk caps (always emitted so a target is never born unbounded). Per-repo size ceiling and a
+# hard limit on how many repos the deep set may grow to under unattended cron. Tune per target.
+GP_MAX_REPO_MB=200
+GP_MAX_DEEP_REPOS=200
 EOF
 mkdir -p "$GP_DIR/repos" "$GP_DIR/state" "$GP_DIR/alerts"
 ledger_init

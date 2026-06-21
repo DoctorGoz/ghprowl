@@ -13,6 +13,7 @@ ghprowl — GitHub Prowler (multi-target leaked-credential watcher)
   ghprowl discover <target>   widen the watch net (tiered: deep clone vs light track)
   ghprowl sweep <target> [N]  light-sweep promotion pass (light -> deep on signal)
   ghprowl watch <target>      detection: clone+gitleaks the deep set, alert on LIVE token
+  ghprowl gc <target> [-n]    reclaim disk: drop orphaned/over-cap clones, compact skip-log + logs (-n=dry-run)
   ghprowl status [target]     dashboard (all targets if none given)
   ghprowl topics [target]     list ntfy topics; 'topics qr <t>' = scannable QR; 'topics test <t>' = ping
   ghprowl list                list configured targets
@@ -33,6 +34,11 @@ need(){ [[ -f "$LIB/$1" ]] || { echo "ghprowl: '$2' not yet available ($LIB/$1 m
 
 run_all(){ # run a lib script across EVERY configured target — the cron entrypoint for watch/discover/sweep.
   local script="$1" label="$2"; shift 2; need "$script" "$label"; local rc=0 b
+  # Run-level lock (fd 8): a long '<op> --all' must not overlap the next cron tick. This is the
+  # self-contained guard — independent of any flock wrapper in the crontab. Per-target watch.sh
+  # keeps its own fd 9 lock; the two don't collide.
+  exec 8>"$GP_ROOT/.${label}-all.lock"
+  flock -n 8 || { echo "ghprowl: '$label --all' already running — skipping this tick" >&2; return 0; }
   for d in "$GP_ROOT"/targets/*/; do
     b=$(basename "$d"); [[ "$b" == _* ]] && continue
     [[ -f "$d/config.env" ]] || continue
@@ -51,6 +57,8 @@ case "$cmd" in
                 load "${1:-}"; need light-sweep.sh sweep;  exec bash "$LIB/light-sweep.sh" "${2:-15}" ;;
   watch)        if [[ "${1:-}" == --all ]]; then run_all watch.sh watch; exit $?; fi
                 load "${1:-}"; need watch.sh watch;        exec bash "$LIB/watch.sh" ;;
+  gc)           if [[ "${1:-}" == --all ]]; then shift; run_all gc.sh gc "$@"; exit $?; fi
+                load "${1:-}"; need gc.sh gc; shift || true; exec bash "$LIB/gc.sh" "$@" ;;
   status)       need status.sh status;      exec bash "$LIB/status.sh" "${1:-}" ;;
   topics)
     # list ntfy alert topics per target (the subscribe keys), or send a one-off confirmation ping.

@@ -13,7 +13,17 @@ MARKERS_RANKED="$GP_DIR/markers-ranked.tsv"
 LOG="${LOG:-$GP_DIR/ghprowl.log}"
 
 ts(){ date -u +%Y-%m-%dT%H:%M:%SZ; }
-log(){ echo "[$(ts)] ${GP_TARGET:-?}: $*" >> "$LOG"; }
+# log() self-rotates: under unattended cron the per-target log grew unbounded (75MB+ observed).
+# When it crosses GP_LOG_MAX_KB, keep the last 1000 lines and drop the rest. Self-limiting:
+# after a trim the file is well under the threshold, so the check passes until it grows again.
+GP_LOG_MAX_KB="${GP_LOG_MAX_KB:-2048}"
+log(){
+  echo "[$(ts)] ${GP_TARGET:-?}: $*" >> "$LOG"
+  local sz; sz=$(stat -c%s "$LOG" 2>/dev/null || echo 0)
+  if (( sz > GP_LOG_MAX_KB*1024 )); then
+    tail -n 1000 "$LOG" > "$LOG.rot" 2>/dev/null && mv "$LOG.rot" "$LOG"
+  fi
+}
 
 notify(){ # title  message  (heads-up only; never the token itself)
   local topic="${GP_NTFY_TOPIC:-}"
