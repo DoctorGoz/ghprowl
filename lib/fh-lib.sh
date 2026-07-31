@@ -237,9 +237,12 @@ fh_attrib_build(){
       for org in $orgs; do
         [[ -n "$org" && "$org" != "CHANGEME"* ]] && printf '%s\t%s\ttargets\n' "$org" "$handle"
       done
-      # Pull markers from markers.tsv (the broad set, not just ranked)
+      # Pull markers from markers.tsv (the broad set, not just ranked).
+      # Skip env-var kind — generic env-var names (PASSWORD, API_KEY, etc.)
+      # match random filenames in the firehose haystack. Domains, endpoints,
+      # and internal hosts are domain-like and unlikely to false-match.
       if [[ -f "$d/markers.tsv" ]]; then
-        grep -v '^#' "$d/markers.tsv" 2>/dev/null | awk -F'\t' -v h="$handle" 'NF>=1{print $1"\t"h"\ttargets"}'
+        grep -v '^#' "$d/markers.tsv" 2>/dev/null | awk -F'\t' -v h="$handle" 'NF>=2 && $2=="env-var"{next} NF>=1{print $1"\t"h"\ttargets"}'
       fi
     done
   fi

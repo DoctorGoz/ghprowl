@@ -147,14 +147,10 @@ while IFS='|' read -r c_id repo_name ref base_sha head_sha detector priority det
   # the authoritative signal, unlike the ingest-time heuristic which was removed
   # (GH Archive intra-hour ordering is not strict; produced ~79K false positives).
   COMPARE_STATUS=$(echo "$COMPARE_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('status',''))" 2>/dev/null || echo '')
+  FORCE_PUSH=0
   if [[ "$COMPARE_STATUS" == "diverged" ]]; then
-    log "scan: [$c_id] force-push CONFIRMED (compare status=diverged) — $repo_name $ref"
-    fh_attrib=$(fh_attrib_resolve "$repo_name" "" "panic:force-push")
-    sqlite3 "$FH_DB" \
-      "INSERT OR IGNORE INTO findings(candidate_id,repo_name,commit_sha,file_path,rule,secret_hash,severity,attribution,validated,created_ts)
-       VALUES($c_id,'$repo_name','$head_sha','','panic:force-push','$(fh_sha256 "${repo_name}:force-push:${head_sha}:${NOW}")','medium','${fh_attrib}','no',$NOW);" 2>/dev/null || true
-    FOUND=$((FOUND + 1))
-    fh_notify_finding "$fh_attrib" "ghprowl-fh: force-push confirmed" "$repo_name / $ref — force-push confirmed (compare status=diverged)" "$repo_name" "$head_sha" "panic:force-push" "medium"
+    FORCE_PUSH=1
+    log "scan: [$c_id] force-push CONFIRMED (compare status=diverged) — deferring; only fires with co-occurring hit"
   fi
 
   # Extract file list and patches from the compare response
@@ -168,6 +164,7 @@ for f in files:
 " 2>/dev/null || echo '')
 
   # ---- filename detector (spec §5 D5 step 1: cheapest first) -----------------
+  CANDIDATE_OTHER_HITS=0
   while IFS= read -r fname; do
     [[ -z "$fname" ]] && continue
     if echo "$fname" | grep -qE "${GP_FH_FILE_PATTERNS}" 2>/dev/null; then
@@ -179,6 +176,7 @@ for f in files:
         "INSERT OR IGNORE INTO findings(candidate_id,repo_name,commit_sha,file_path,rule,secret_hash,severity,attribution,validated,created_ts)
          VALUES($c_id,'$repo_name','$head_sha','$fname','filename:${matched_pattern}','$(fh_sha256 "${repo_name}:${fname}:filename:${NOW}")','medium','${fh_attrib}','no',$NOW);" 2>/dev/null || true
       FOUND=$((FOUND + 1))
+      CANDIDATE_OTHER_HITS=$((CANDIDATE_OTHER_HITS + 1))
       fh_notify_finding "$fh_attrib" "ghprowl-fh: filename hit" "$repo_name / $fname matches filename detector" "$repo_name" "$head_sha" "filename:${matched_pattern}" "medium"
     fi
   done < <(echo "$FILES_JSON" | python3 -c "import json,sys; [print(json.loads(l)['filename']) for l in sys.stdin if l.strip()]" 2>/dev/null)
@@ -257,11 +255,26 @@ for f in data:
         "$repo_name" "$commit" "$rule" "$severity"
 
       FOUND=$((FOUND + 1))
+      CANDIDATE_OTHER_HITS=$((CANDIDATE_OTHER_HITS + 1))
     done
   fi
 
   # Clean up temp patches immediately — never persist raw content (C3, §5 D5)
   rm -rf "$PATCH_DIR" 2>/dev/null
+
+  # Deferred force-push finding: only fire when the candidate also had a
+  # filename or gitleaks hit — a force-push alone is routine, but a
+  # force-push on a repo that also tripped detectors suggests evidence
+  # scrubbing (spec §5 D5).
+  if (( FORCE_PUSH && CANDIDATE_OTHER_HITS > 0 )); then
+    log "scan: [$c_id] force-push WITH co-occurring hits — creating finding"
+    fh_attrib=$(fh_attrib_resolve "$repo_name" "" "panic:force-push")
+    sqlite3 "$FH_DB" \
+      "INSERT OR IGNORE INTO findings(candidate_id,repo_name,commit_sha,file_path,rule,secret_hash,severity,attribution,validated,created_ts)
+       VALUES($c_id,'$repo_name','$head_sha','','panic:force-push','$(fh_sha256 "${repo_name}:force-push:${head_sha}:${NOW}")','medium','${fh_attrib}','no',$NOW);" 2>/dev/null || true
+    FOUND=$((FOUND + 1))
+    fh_notify_finding "$fh_attrib" "ghprowl-fh: force-push (with hits)" "$repo_name / $ref — force-push with co-occurring detector hits" "$repo_name" "$head_sha" "panic:force-push" "medium"
+  fi
 
   # Mark candidate as scanned
   sqlite3 "$FH_DB" "UPDATE candidates SET state='fetched' WHERE id=$c_id;" 2>/dev/null || true
