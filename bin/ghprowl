@@ -27,6 +27,7 @@ ghprowl — GitHub Prowler (multi-target leaked-credential watcher)
   ghprowl firehose status    dashboard: window, queue, budget, disk, findings
   ghprowl firehose findings [--since D] [--attributed] [--severity S] [--limit N]
                              review findings locally (no outbound reporting in v1)
+  ghprowl firehose inspect <url>  deep-dive a GitHub commit/repo for security signals
   ghprowl firehose gc [-n]   TTL evict, vacuum, enforce disk cap (-n=dry-run)
   ghprowl firehose selftest  offline test suite (no network)
 
@@ -134,6 +135,7 @@ case "$cmd" in
       scan)     need fh-scan.sh     firehose-scan;     exec bash "$LIB/fh-scan.sh"     "$@" ;;
       status)   need fh-status.sh   firehose-status;   exec bash "$LIB/fh-status.sh"   "$@" ;;
       findings) need fh-findings.sh firehose-findings; exec bash "$LIB/fh-findings.sh" "$@" ;;
+      inspect)  need fh-inspect.sh firehose-inspect; exec bash "$LIB/fh-inspect.sh" "$@" ;;
       gc)       need fh-gc.sh       firehose-gc;       exec bash "$LIB/fh-gc.sh"       "$@" ;;
       selftest) need fh-selftest.sh firehose-selftest; exec bash "$LIB/fh-selftest.sh" ;;
       ""|-h|--help)
@@ -156,6 +158,12 @@ ghprowl firehose — population-wide GitHub leak detection
       Review findings locally. --attributed shows only
       in-scope programs. --since accepts YYYY-MM-DD, "24h",
       "7d", or "all".
+
+  ghprowl firehose inspect <github-url>
+      Deep-dive a GitHub commit/repo for security signals:
+      secrets (gitleaks), auth posture, filename patterns,
+      info disclosure, and target attribution. Manual triage
+      tool — does NOT write to the detection database.
 
   ghprowl firehose gc [-n]
       TTL evict pushes/actors outside the correlation window,
