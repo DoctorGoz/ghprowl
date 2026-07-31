@@ -365,22 +365,31 @@ $url"
     return 0
   fi
 
-  # Tier 2: universal high-signal alerts (opt-in, separate topic)
+  # Tier 2: universal high-signal alerts (opt-in, separate topic).
+  # These must be genuinely rare — the channel is "someone somewhere just
+  # leaked something real," not "here's every force-push on GitHub."
+  # ~1-2/day is the target. Criteria:
+  #   - high/critical severity (excludes medium force-push diverged which is
+  #     routine on large OSS repos)
+  #   - exfil:* at any severity (near-zero false-positive)
   local universal_topic="${GP_FH_NTFY_TOPIC_UNIVERSAL:-}"
   if [[ -n "$universal_topic" && "$universal_topic" != CHANGEME* ]]; then
     local should_alert=0
-    # Exfil-channel signatures are near-zero false-positive — attacker infra
-    [[ "$detector" == exfil:* ]] && should_alert=1
-    # Confirmed panics: repo went private/deleted right after a push
-    [[ "$detector" == panic:* ]] && should_alert=1
-    # Critical-severity gitleaks finds (real secrets extracted)
-    [[ "$severity" == "critical" ]] && should_alert=1
+    local tag="warning"
 
-    if (( should_alert )); then
-      local tag="warning"
-      [[ "$detector" == exfil:* ]] && tag="skull"
+    # Exfil-channel signatures — near-zero FP regardless of severity
+    if [[ "$detector" == exfil:* ]]; then
+      should_alert=1; tag="skull"
+    fi
+    # High/critical only: 404-confirmed panics, critical gitleaks secrets.
+    # Medium force-push diverged is too common (routine on large OSS repos).
+    if [[ "$severity" == "high" || "$severity" == "critical" ]]; then
+      should_alert=1
       [[ "$detector" == panic:* ]] && tag="zap"
       [[ "$severity" == "critical" ]] && tag="rotating_light"
+    fi
+
+    if (( should_alert )); then
       curl -s -m 10 -H "Title: $title" -H "Priority: high" -H "Tags: $tag" \
            -H "Click: $url" -d "$full_msg" "https://ntfy.sh/$universal_topic" >/dev/null 2>&1 || true
     fi
