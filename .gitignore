@@ -4,6 +4,12 @@
 !/targets/_template/
 !/targets/_template/**
 
+# Firehose OPERATOR data — NEVER commit (config, db, logs, findings, budget, cursor).
+# Only the generic _template ships with the tool.
+/firehose/*
+!/firehose/_template/
+!/firehose/_template/**
+
 # Runtime / editor / OS cruft
 *.log
 *.swp
@@ -11,3 +17,7 @@
 .DS_Store
 __pycache__/
 *.pyc
+
+# Run-level lock files (created by unattended cron, stale when a run dies)
+.*-all.lock
+.firehose.lock

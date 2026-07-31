@@ -18,8 +18,21 @@ ghprowl — GitHub Prowler (multi-target leaked-credential watcher)
   ghprowl topics [target]     list ntfy topics; 'topics qr <t>' = scannable QR; 'topics test <t>' = ping
   ghprowl list                list configured targets
 
+  === firehose (population-wide leak detection) ===
+
+  ghprowl firehose ingest [--hours N] [--dry-run]
+                             pull GH Archive hours, run free detectors, queue candidates
+  ghprowl firehose scan [--limit N] [--dry-run]
+                             spend API budget on queued candidates (compare + gitleaks)
+  ghprowl firehose status    dashboard: window, queue, budget, disk, findings
+  ghprowl firehose findings [--since D] [--attributed] [--severity S] [--limit N]
+                             review findings locally (no outbound reporting in v1)
+  ghprowl firehose gc [-n]   TTL evict, vacuum, enforce disk cap (-n=dry-run)
+  ghprowl firehose selftest  offline test suite (no network)
+
   watch/discover/sweep accept --all instead of a <target> to run every configured target (cron use).
 Targets live in $GP_ROOT/targets/<handle>/ (config.env + per-target state).
+Firehose state lives in $GP_ROOT/firehose/ (separate storage, separate caps).
 EOF
 }
 
@@ -63,22 +76,34 @@ case "$cmd" in
   topics)
     # list ntfy alert topics per target (the subscribe keys), or send a one-off confirmation ping.
     # 'topics test <handle>' fires a harmless push so you can verify a subscription end-to-end.
-    if [[ "${1:-}" == test ]]; then
-      load "${2:-}"
+    # Resolve a topic name — can be a target handle or 'firehose-universal'.
+    fh_resolve_topic(){
+      local name="$1"
+      if [[ "$name" == "firehose-universal" ]]; then
+        local fh_cfg="$GP_ROOT/firehose/config.env"
+        [[ -f "$fh_cfg" ]] || { echo "ghprowl: firehose config not found" >&2; exit 1; }
+        local ut; ut=$(sed -n 's/^GP_FH_NTFY_TOPIC_UNIVERSAL="\(.*\)"$/\1/p' "$fh_cfg")
+        [[ -z "$ut" || "$ut" == CHANGEME* ]] && { echo "ghprowl: no universal topic set in firehose config" >&2; exit 1; }
+        echo "$ut"
+        return 0
+      fi
+      load "$name"
       [[ -z "${GP_NTFY_TOPIC:-}" || "$GP_NTFY_TOPIC" == CHANGEME* ]] && \
         { echo "ghprowl: no ntfy topic set for '$GP_TARGET'" >&2; exit 1; }
-      curl -s -m 10 -H "Title: ghprowl[$GP_TARGET]: test ping" -H "Priority: default" \
+      echo "$GP_NTFY_TOPIC"
+    }
+
+    if [[ "${1:-}" == test ]]; then
+      _gh_topic=$(fh_resolve_topic "${2:-}"); _gh_lbl="${2:-}"
+      curl -s -m 10 -H "Title: ghprowl[$_gh_lbl]: test ping" -H "Priority: default" \
            -H "Tags: white_check_mark" \
-           -d "ghprowl alerting for '$GP_TARGET' is live. Test ping only — no finding." \
-           "https://ntfy.sh/$GP_NTFY_TOPIC" >/dev/null \
-        && echo "sent test ping -> ntfy.sh/$GP_NTFY_TOPIC  ($GP_TARGET)" \
+           -d "ghprowl alerting for '$_gh_lbl' is live. Test ping only — no finding." \
+           "https://ntfy.sh/$_gh_topic" >/dev/null \
+        && echo "sent test ping -> ntfy.sh/$_gh_topic  ($_gh_lbl)" \
         || { echo "ghprowl: test ping failed" >&2; exit 1; }
     elif [[ "${1:-}" == qr ]]; then
-      # render the subscribe URL as a terminal QR so you can scan it with your phone (no typing).
-      load "${2:-}"
-      [[ -z "${GP_NTFY_TOPIC:-}" || "$GP_NTFY_TOPIC" == CHANGEME* ]] && \
-        { echo "ghprowl: no ntfy topic set for '$GP_TARGET'" >&2; exit 1; }
-      url="https://ntfy.sh/$GP_NTFY_TOPIC"; echo "scan to subscribe:  $url"
+      _gh_topic=$(fh_resolve_topic "${2:-}"); _gh_lbl="${2:-}"
+      url="https://ntfy.sh/$_gh_topic"; echo "scan to subscribe:  $url  ($_gh_lbl)"
       if command -v qrencode >/dev/null; then qrencode -t ANSIUTF8 "$url"
       elif python3 -c 'import qrcode' 2>/dev/null; then
         python3 -c 'import sys,qrcode; q=qrcode.QRCode(border=1); q.add_data(sys.argv[1]); q.make(); q.print_ascii(invert=True)' "$url"
@@ -92,8 +117,58 @@ case "$cmd" in
         t=$(sed -n 's/^GP_NTFY_TOPIC="\(.*\)"$/\1/p' "$d/config.env")
         printf '%-24s %-38s %s\n' "$b" "${t:-<unset>}" "https://ntfy.sh/${t:-<unset>}"
       done
+      # Firehose universal topic (if configured)
+      FH_CFG="$GP_ROOT/firehose/config.env"
+      if [[ -f "$FH_CFG" ]]; then
+        ut=$(sed -n 's/^GP_FH_NTFY_TOPIC_UNIVERSAL="\(.*\)"$/\1/p' "$FH_CFG")
+        if [[ -n "$ut" && "$ut" != CHANGEME* ]]; then
+          printf '%-24s %-38s %s\n' "firehose-universal" "$ut" "https://ntfy.sh/$ut"
+        fi
+      fi
     fi ;;
   list)         ls -1 "$GP_ROOT/targets" 2>/dev/null | grep -vE '^_' || true ;;
+  firehose)
+    sub="${1:-}"; shift || true
+    case "$sub" in
+      ingest)   need fh-ingest.sh   firehose-ingest;   exec bash "$LIB/fh-ingest.sh"   "$@" ;;
+      scan)     need fh-scan.sh     firehose-scan;     exec bash "$LIB/fh-scan.sh"     "$@" ;;
+      status)   need fh-status.sh   firehose-status;   exec bash "$LIB/fh-status.sh"   "$@" ;;
+      findings) need fh-findings.sh firehose-findings; exec bash "$LIB/fh-findings.sh" "$@" ;;
+      gc)       need fh-gc.sh       firehose-gc;       exec bash "$LIB/fh-gc.sh"       "$@" ;;
+      selftest) need fh-selftest.sh firehose-selftest; exec bash "$LIB/fh-selftest.sh" ;;
+      ""|-h|--help)
+        cat <<HELP
+ghprowl firehose — population-wide GitHub leak detection
+
+  ghprowl firehose ingest [--hours N] [--dry-run]
+      Pull GH Archive hours, run free detectors (D1-D4, D6),
+      queue candidates for scanning.
+
+  ghprowl firehose scan [--limit N] [--dry-run]
+      Spend API budget on queued candidates: compare fetch,
+      filename detector, gitleaks, attribution.
+
+  ghprowl firehose status
+      Dashboard: correlation window, queue depths, budget,
+      disk usage, finding counts.
+
+  ghprowl firehose findings [--since D] [--attributed] [--severity S] [--limit N]
+      Review findings locally. --attributed shows only
+      in-scope programs. --since accepts YYYY-MM-DD, "24h",
+      "7d", or "all".
+
+  ghprowl firehose gc [-n]
+      TTL evict pushes/actors outside the correlation window,
+      vacuum the database, rotate logs, clear tmp scratch,
+      drop oldest raw files if over disk cap. -n=dry-run.
+
+  ghprowl firehose selftest
+      Offline test suite against synthetic fixtures.
+      No network calls. Exit non-zero on any failure.
+HELP
+        ;;
+      *) echo "ghprowl firehose: unknown subcommand '$sub'" >&2; exit 2 ;;
+    esac ;;
   ""|-h|--help) usage ;;
   *)            echo "ghprowl: unknown command '$cmd'" >&2; usage; exit 2 ;;
 esac

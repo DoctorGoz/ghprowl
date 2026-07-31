@@ -1,0 +1,32 @@
+# ghprowl firehose — exfil-channel signatures (TRACKED: generic patterns only)
+#
+# Format: pattern<TAB>field<TAB>class<TAB>notes
+#   pattern — case-insensitive substring match
+#   field   — repo_name | ref | description (which field to match against)
+#   class   — short label for the detector output (e.g. "npm-worm-2025")
+#   notes   — human-readable context (not parsed by the tool)
+#
+# Copy to ../exfil-signatures.tsv on first run; the operator copy is gitignored
+# and never overwritten by git pull. Add program-specific signatures there.
+#
+# Known malware families exfiltrate stolen credentials TO public GitHub repos
+# using predictable repo names, branch names, and descriptions. Attacker infra
+# is more regular than victim mistakes, so these run at near-zero false-positive
+# rate and harvest live credentials in bulk.
+#
+# These shipped entries are the publicly documented signatures from 2025–2026
+# npm worm / supply-chain campaigns. Extend with new campaigns as they surface;
+# maintain the class label so findings can be grouped.
+
+# === npm worm campaign signatures (2025-2026) ===
+# Shai-Hulud worm: publishes stolen .npmrc / .env files to repos under
+# predictable naming when it compromises a developer machine
+shai-hulud	repo_name	shai-hulud-worm	Shai-Hulud npm worm — publishes stolen creds to public repos
+# Generic worm exfil: compromised machines push secrets to repos with these
+# naming conventions (documented across multiple campaigns)
+stolen-secrets	repo_name	worm-exfil-generic	Generic worm exfil — "stolen-secrets" repo pattern
+exfiltrated	repo_name	worm-exfil-generic	Generic worm exfil — "exfiltrated" repo pattern
+leaked-data	repo_name	worm-exfil-generic	Generic worm exfil — "leaked-data" repo pattern
+# Worm branches: exfil to throwaway branches with predictable names
+exfil-	ref	worm-exfil-branch	Worm exfil branch — "exfil-*" naming pattern
+dump-	ref	worm-exfil-branch	Worm exfil branch — "dump-*" naming pattern
