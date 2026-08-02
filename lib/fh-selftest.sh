@@ -281,7 +281,8 @@ fh_fname_fires() {
 for f in ".env" ".env.local" ".env.production" "app/.env.staging" \
          "id_rsa" "id_ed25519" "id_ecdsa" "server.key" "cert.pem" \
          ".pgpass" ".netrc" ".git-credentials" ".kube/config" \
-         "terraform.tfstate" ".bash_history" "vault.kdbx" "db.bak"; do
+         "terraform.tfstate" ".bash_history" "vault.kdbx" "db.bak" \
+         "public/certs/server.pem" "public/.env" "public_html/.env.production"; do
   if fh_fname_fires "$f"; then
     pass "T8-hit: $f matches filename detector"
   else
@@ -295,7 +296,8 @@ done
 for f in ".env.example" ".env.reference" ".env.sample" "frontend/.env.example" \
          "id_rsa.pub" "id_ed25519.pub" "cert.crt" "cert.csr" \
          "test/fixtures/id_rsa" "README.md" "main.go" "bundle.js.map" \
-         "environment.ts" "config.environment"; do
+         "environment.ts" "config.environment" \
+         "oci_api_key_public.pem" "public_key.pem" "rsa_public.key"; do
   if ! fh_fname_fires "$f"; then
     pass "T8-miss: $f correctly ignored"
   else
@@ -382,6 +384,44 @@ if [[ "$(fh_classify_compare "$REPLACED")" != "error" ]]; then
   pass "T8d-guard: replaced history is not misread as a retryable error"
 else
   fail "T8d-guard" "replaced history misclassified as error (infinite retry)"
+fi
+
+# --- T8e: gist file filter ---------------------------------------------------
+# Gists are filtered by type before size. Binary media was 27 of 379 sampled gist
+# files but 74 MB of 114 MB — two thirds of the bandwidth for zero detection
+# value, since gitleaks cannot read it. Dropping those is what makes a 1 MB cap
+# affordable for the text that actually carries secrets.
+echo "--- T8e: gist file filter"
+eval "$(grep -E "^GP_FH_GIST_(SKIP_EXT|MAX_FILE_KB)=" "$_fh_tpl")"
+gist_scans() {                               # gist_scans <filename> <size_bytes>
+  local f="$1" sz="$2"
+  echo "$f" | grep -qiE "$GP_FH_GIST_SKIP_EXT" 2>/dev/null && return 1
+  (( sz > GP_FH_GIST_MAX_FILE_KB * 1024 )) && return 1
+  return 0
+}
+for f in "screenshot.png" "demo.mp4" "archive.zip" "font.woff2" "report.pdf" "lib.so"; do
+  if ! gist_scans "$f" 1024; then
+    pass "T8e: $f skipped as binary regardless of size"
+  else
+    fail "T8e" "$f should be skipped by GP_FH_GIST_SKIP_EXT"
+  fi
+done
+for f in "gistfile1.txt" ".env" "config.yaml" "notes.md" "script.py"; do
+  if gist_scans "$f" 2048; then
+    pass "T8e: $f scanned"
+  else
+    fail "T8e" "$f should be scanned"
+  fi
+done
+if ! gist_scans "huge.log" $((5 * 1024 * 1024)); then
+  pass "T8e: a 5 MB text file is skipped by the size cap"
+else
+  fail "T8e" "5 MB text should exceed GP_FH_GIST_MAX_FILE_KB"
+fi
+if gist_scans "output.log" $((900 * 1024)); then
+  pass "T8e: a 900 KB log is scanned (was skipped under the old 256 KB cap)"
+else
+  fail "T8e" "900 KB text should be under the cap"
 fi
 
 # --- T9: findings store sha256(secret), never plaintext ----------------------

@@ -133,6 +133,7 @@ case "$cmd" in
     case "$sub" in
       ingest)   need fh-ingest.sh   firehose-ingest;   exec bash "$LIB/fh-ingest.sh"   "$@" ;;
       scan)     need fh-scan.sh     firehose-scan;     exec bash "$LIB/fh-scan.sh"     "$@" ;;
+      gists)    need fh-gists.sh    firehose-gists;    exec bash "$LIB/fh-gists.sh"    "$@" ;;
       status)   need fh-status.sh   firehose-status;   exec bash "$LIB/fh-status.sh"   "$@" ;;
       findings) need fh-findings.sh firehose-findings; exec bash "$LIB/fh-findings.sh" "$@" ;;
       inspect)  need fh-inspect.sh firehose-inspect; exec bash "$LIB/fh-inspect.sh" "$@" ;;
@@ -149,6 +150,12 @@ ghprowl firehose — population-wide GitHub leak detection
   ghprowl firehose scan [--limit N] [--dry-run]
       Spend API budget on queued candidates: compare fetch,
       filename detector, gitleaks, attribution.
+
+  ghprowl firehose gists [--pages N] [--dry-run]
+      Poll recent public gists and scan their contents.
+      GistEvent is absent from the event stream, so gists get
+      their own poller. The listing is metered; the raw content
+      fetches are not, so a run costs ~1 call per 100 gists.
 
   ghprowl firehose status
       Dashboard: correlation window, queue depths, budget,

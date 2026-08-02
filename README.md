@@ -143,6 +143,32 @@ same filename: `.env.example` beside `.env`, `id_rsa.pub` beside `id_rsa`, a fix
 `test/`. In a 4,087-file sample of live pushes, **every single dotenv file was a template** — without
 the exclusion pass the `.env` rule is unusable.
 
+### Gists are a separate stream
+
+`GistEvent` no longer exists in the public event stream — a census of a full GH Archive hour, 172,166
+events, returned zero of them. So gists cannot be detected during ingest at all, and get their own
+poller over `/gists/public`.
+
+The economics invert compared to pushes. A listing page covers 100 gists for one metered call, and
+every file in it carries a `raw_url` on `gist.githubusercontent.com` — **those raw fetches do not
+consume the REST quota**, so scanning the content of every public gist costs roughly three metered
+calls an hour.
+
+The detector emphasis inverts too. On a push, a filename is strong evidence: someone committed a file
+called `.env`. On a gist it is nearly worthless — GitHub names an unnamed paste `gistfile1.txt`, and
+in a 107-file sample the filename rule matched nothing at all. **The signal in a gist is its
+contents**, so gitleaks does the work and the filename detector rides along only because it is free.
+
+Files are filtered by type before size. Binary media was 27 of 379 sampled gist files but 74 MB of
+114 MB — two thirds of the bandwidth for zero detection value, since gitleaks cannot read it.
+Dropping those by extension is what makes a generous 1 MB size cap affordable for the text that
+actually carries secrets.
+
+```bash
+ghprowl firehose gists              # poll and scan gists created since the last run
+ghprowl firehose gists --pages 5    # walk further back
+```
+
 ### Cost control
 
 Three hard limits, because an unbounded firehose will happily eat the machine:
@@ -158,6 +184,7 @@ Three hard limits, because an unbounded firehose will happily eat the machine:
 ```bash
 ghprowl firehose ingest          # pull the next event-stream hour, run the free detectors
 ghprowl firehose scan --limit N  # spend API budget on queued candidates
+ghprowl firehose gists           # poll and scan recent public gists (separate stream)
 ghprowl firehose findings        # review locally (--attributed, --since, --severity)
 ghprowl firehose inspect <url>   # triage one commit or repo by hand
 ghprowl firehose status          # window, queue, budget, disk, findings
@@ -214,7 +241,7 @@ precision comes from.
 | `topics qr <target>` | Render the subscribe URL as a scannable terminal QR (no phone typing). |
 | `topics test <target>` | Send a harmless confirmation ping to verify a subscription end-to-end. |
 | `list` | List configured targets. |
-| `firehose <sub>` | Population-wide mode — see [Firehose mode](#firehose-mode). Subcommands: `ingest`, `scan`, `findings`, `inspect`, `status`, `gc`, `selftest`. |
+| `firehose <sub>` | Population-wide mode — see [Firehose mode](#firehose-mode). Subcommands: `ingest`, `scan`, `gists`, `findings`, `inspect`, `status`, `gc`, `selftest`. |
 
 `watch`, `discover`, and `sweep` accept `--all` instead of a target to run every configured target —
 the entry point for cron.
@@ -278,6 +305,9 @@ with a working default.
 | `GP_FH_FILE_PATTERNS` | Filename rule — only patterns where the filename alone is the news. |
 | `GP_FH_FILE_EXCLUDE` | Case-insensitive suppressor for the harmless twin of a pattern. **Leave non-empty:** an empty expression matches every filename and disables the detector rather than the filter. |
 | `GP_FH_BULK_COMMIT_THRESHOLD` | `total_commits` at or above this marks a bulk import (default 100). |
+| `GP_FH_GIST_PAGES` | Listing pages per `gists` run, 100 gists each. Public gist volume is ~250-300/hour. |
+| `GP_FH_GIST_MAX_FILE_KB` | Skip gist files above this (default 1024). Median gist file is 2 KB; this only bites the tail. |
+| `GP_FH_GIST_SKIP_EXT` | Extensions skipped at any size — binary media gitleaks cannot read. |
 | `GP_FH_ATTRIB_SOURCES` | Where attribution identifiers come from. Empty means every finding is `unknown` — detect-only, no pushes. |
 | `GP_FH_NTFY_TOPIC_UNIVERSAL` | Tier 2 topic. Unset by default, which means no universal alerts at all. |
 | `GP_FH_SCAN_BATCH` | Candidates fetched per `scan` invocation, priority-ordered. |
@@ -311,6 +341,7 @@ A concurrency `flock` per operation means a long cycle and the next cron tick ne
 # firehose mode (optional) — flock so a slow ingest never overlaps the next tick
 7,37 * * * *  flock -n /tmp/ghprowl-fh.lock ~/.local/bin/ghprowl firehose ingest >/dev/null 2>&1
 */20 * * * *  ~/.local/bin/ghprowl firehose scan --limit 200          >/dev/null 2>&1
+51 * * * *    ~/.local/bin/ghprowl firehose gists                     >/dev/null 2>&1
 23 4   * * *  ~/.local/bin/ghprowl firehose gc                        >/dev/null 2>&1
 ```
 

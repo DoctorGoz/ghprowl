@@ -26,6 +26,7 @@ export FH_CONFIG="$FH_DIR/config.env"
 export FH_TEMPLATE="$FH_DIR/_template"
 export FH_BUDGET_FILE="$FH_DIR/budget.json"
 export FH_CURSOR="$FH_DIR/cursor"
+export FH_GIST_CURSOR="$FH_DIR/gists.cursor"
 export FH_SIGS="$FH_DIR/exfil-signatures.tsv"
 export FH_ATTRIB_EXTRA="$FH_DIR/attribution-extra.tsv"
 export FH_TMP="$FH_DIR/tmp"
@@ -324,6 +325,13 @@ fh_sha256(){ printf '%s' "$1" | sha256sum | awk '{print $1}'; }
 # Build a GitHub URL from repo and optional commit SHA.
 fh_github_url(){
   local repo="$1" sha="${2:-}"
+  # Gist findings carry a "gist:<id>" pseudo-repo because gists have no
+  # owner/name pair. They also live on a different host, so the notification
+  # Click header has to be built differently or it lands on a 404.
+  if [[ "$repo" == gist:* ]]; then
+    echo "https://gist.github.com/${repo#gist:}"
+    return
+  fi
   if [[ -n "$sha" && "$sha" != "0000000000000000000000000000000000000000" ]]; then
     echo "https://github.com/$repo/commit/$sha"
   else
