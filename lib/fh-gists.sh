@@ -34,16 +34,18 @@ ghprowl firehose gists — poll and scan recent public gists
   --help       This message
 
 Stops early at the cursor, so a normal run only covers gists created since the
-last one. The listing is metered; raw content fetches are not.
+last one and a caught-up run costs a single call. The listing is metered; raw
+content fetches are not. Polling shares the firehose lock, so a tick can be
+skipped by a long scan — the extra default pages exist to absorb that.
 EOF
 }
 
 DRY_RUN=0
-PAGES="${GP_FH_GIST_PAGES:-3}"
+PAGES="${GP_FH_GIST_PAGES:-5}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --pages) PAGES="${2:-3}"; shift ;;
+    --pages) PAGES="${2:-5}"; shift ;;
     --dry-run) DRY_RUN=1 ;;
     --help|-h) usage; exit 0 ;;
     *) echo "fh-gists: unknown option: $1" >&2; usage; exit 2 ;;
@@ -56,7 +58,7 @@ fh_config_load
 fh_db_init
 fh_budget_init
 
-MAX_FILE_KB="${GP_FH_GIST_MAX_FILE_KB:-1024}"
+MAX_FILE_KB="${GP_FH_GIST_MAX_FILE_KB:-4096}"
 SKIP_EXT="${GP_FH_GIST_SKIP_EXT:-}"
 CURSOR=""
 [[ -f "$FH_GIST_CURSOR" ]] && CURSOR=$(cat "$FH_GIST_CURSOR" 2>/dev/null)

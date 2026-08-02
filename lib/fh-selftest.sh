@@ -413,15 +413,27 @@ for f in "gistfile1.txt" ".env" "config.yaml" "notes.md" "script.py"; do
     fail "T8e" "$f should be scanned"
   fi
 done
-if ! gist_scans "huge.log" $((5 * 1024 * 1024)); then
-  pass "T8e: a 5 MB text file is skipped by the size cap"
+if ! gist_scans "huge.log" $((14 * 1024 * 1024)); then
+  pass "T8e: a 14 MB text file is skipped by the size cap"
 else
-  fail "T8e" "5 MB text should exceed GP_FH_GIST_MAX_FILE_KB"
+  fail "T8e" "14 MB text should exceed GP_FH_GIST_MAX_FILE_KB"
 fi
+# Logs are a deliberate keep: credentials get printed into them, so the cap is
+# set high enough to cover the pasted-log tail rather than quietly dropping it.
 if gist_scans "output.log" $((900 * 1024)); then
-  pass "T8e: a 900 KB log is scanned (was skipped under the old 256 KB cap)"
+  pass "T8e: a 900 KB log is scanned (skipped under the old 256 KB cap)"
 else
-  fail "T8e" "900 KB text should be under the cap"
+  fail "T8e" "900 KB log should be under the cap"
+fi
+if gist_scans "krb_b64.txt" $((2108 * 1024)); then
+  pass "T8e: a 2 MB base64 blob is scanned (skipped under a 1 MB cap)"
+else
+  fail "T8e" "2 MB text should be under the cap"
+fi
+if gist_scans "Install.txt" $((1582 * 1024)); then
+  pass "T8e: a 1.5 MB installer log is scanned"
+else
+  fail "T8e" "1.5 MB log should be under the cap"
 fi
 
 # --- T9: findings store sha256(secret), never plaintext ----------------------

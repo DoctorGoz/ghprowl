@@ -161,8 +161,15 @@ contents**, so gitleaks does the work and the filename detector rides along only
 
 Files are filtered by type before size. Binary media was 27 of 379 sampled gist files but 74 MB of
 114 MB — two thirds of the bandwidth for zero detection value, since gitleaks cannot read it.
-Dropping those by extension is what makes a generous 1 MB size cap affordable for the text that
-actually carries secrets.
+Dropping those by extension is what makes a generous size cap affordable for the text that actually
+carries secrets.
+
+The cap matters more than it looks, because **pasted logs are one of the better places to find a
+credential** — things get printed into them that nobody intended to publish. Text coverage by cap ran
+98.3% at 1 MB, 99.4% at 4 MB and 99.7% at 8 MB, for 18.7 / 24.7 / 28.8 MB of transfer per run. The
+curve is flat, so the default sits at 4 MB: it buys the credential-adjacent tail (installer logs, a
+base64 Kerberos blob) for about 6 MB, and going further buys one more file. Raw fetches are
+unmetered, so the only cost is bandwidth and scan time.
 
 ```bash
 ghprowl firehose gists              # poll and scan gists created since the last run
@@ -306,7 +313,7 @@ with a working default.
 | `GP_FH_FILE_EXCLUDE` | Case-insensitive suppressor for the harmless twin of a pattern. **Leave non-empty:** an empty expression matches every filename and disables the detector rather than the filter. |
 | `GP_FH_BULK_COMMIT_THRESHOLD` | `total_commits` at or above this marks a bulk import (default 100). |
 | `GP_FH_GIST_PAGES` | Listing pages per `gists` run, 100 gists each. Public gist volume is ~250-300/hour. |
-| `GP_FH_GIST_MAX_FILE_KB` | Skip gist files above this (default 1024). Median gist file is 2 KB; this only bites the tail. |
+| `GP_FH_GIST_MAX_FILE_KB` | Skip gist files above this (default 4096). Median gist file is 2 KB; the tail is where pasted logs live, so the cap is deliberately generous. |
 | `GP_FH_GIST_SKIP_EXT` | Extensions skipped at any size — binary media gitleaks cannot read. |
 | `GP_FH_ATTRIB_SOURCES` | Where attribution identifiers come from. Empty means every finding is `unknown` — detect-only, no pushes. |
 | `GP_FH_NTFY_TOPIC_UNIVERSAL` | Tier 2 topic. Unset by default, which means no universal alerts at all. |
