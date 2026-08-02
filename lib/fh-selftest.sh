@@ -330,12 +330,45 @@ classify_is() {                              # classify_is <expected> <body>
 classify_is repo-gone        '{"message":"Not Found","status":"404"}'
 classify_is history-replaced '{"message":"No common ancestor between abc123 and def456.","status":"404"}'
 classify_is diff-too-large   '{"message":"Server Error: Sorry, this diff is taking too long to generate.","status":"422"}'
+classify_is takedown         '{"message":"Repository access blocked","status":"451"}'
+classify_is takedown         '{"message":"Unavailable For Legal Reasons","status":"451"}'
+classify_is repo-empty       '{"message":"Git Repository is empty.","status":"409"}'
 classify_is error            '{"error":"fetch-failed"}'
 classify_is diverged         '{"status":"diverged","total_commits":8,"files":[]}'
 classify_is ok               '{"status":"ahead","total_commits":1,"files":[]}'
 classify_is ok               '{"status":"identical","total_commits":0,"files":[]}'
 # The commit fallback response has no status field but is a valid payload.
 classify_is ok               '{"sha":"abc123","files":[{"filename":"a.txt"}]}'
+
+# --- bulk-push threshold ---
+# total_commits rides along in a response already paid for. The gate is a plain
+# numeric comparison, but it must not fire on ordinary traffic (the observed
+# maximum in a 119-response sample was 8) and must tolerate a missing field.
+bulk_fires() {
+  local n; n=$(python3 -c "import json,sys; print(json.load(sys.stdin).get('total_commits') or 0)" <<< "$1" 2>/dev/null || echo 0)
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  (( n >= ${GP_FH_BULK_COMMIT_THRESHOLD:-100} ))
+}
+if ! bulk_fires '{"status":"ahead","total_commits":1}'; then
+  pass "T8d-bulk: a 1-commit push is not bulk"
+else
+  fail "T8d-bulk" "1 commit should not trip the bulk threshold"
+fi
+if ! bulk_fires '{"status":"ahead","total_commits":8}'; then
+  pass "T8d-bulk: 8 commits (observed sample max) is not bulk"
+else
+  fail "T8d-bulk" "8 commits should not trip the bulk threshold"
+fi
+if bulk_fires '{"status":"ahead","total_commits":5000}'; then
+  pass "T8d-bulk: 5000 commits trips the bulk threshold"
+else
+  fail "T8d-bulk" "5000 commits should trip the bulk threshold"
+fi
+if ! bulk_fires '{"sha":"abc","files":[]}'; then
+  pass "T8d-bulk: missing total_commits degrades to not-bulk"
+else
+  fail "T8d-bulk" "absent total_commits must not trip the threshold"
+fi
 
 # A replaced history must NOT be classified as a plain repo-gone or a generic
 # error -- those are the two misreads that caused the retry loop.

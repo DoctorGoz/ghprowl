@@ -87,6 +87,22 @@ fi
 
 mkdir -p "$FH_TMP"
 
+# Emit a deferred structural finding for the candidate currently being scanned.
+# Three signals now share this exact shape and gate, so they share one writer.
+# It reads c_id/repo_name/ref/head_sha/NOW from the enclosing loop and updates
+# FOUND in place, which works because the loop is fed by a here-string rather
+# than a pipe and therefore does not run in a subshell.
+emit_structural_finding(){
+  local rule="$1" title="$2" desc="$3" attrib
+  log "scan: [$c_id] ${rule} WITH co-occurring hits — creating finding"
+  attrib=$(fh_attrib_resolve "$repo_name" "" "$rule")
+  sqlite3 "$FH_DB" \
+    "INSERT OR IGNORE INTO findings(candidate_id,repo_name,commit_sha,file_path,rule,secret_hash,severity,attribution,validated,created_ts)
+     VALUES($c_id,'$repo_name','$head_sha','','${rule}','$(fh_sha256 "${repo_name}:${rule}:${head_sha}:${NOW}")','medium','${attrib}','no',$NOW);" 2>/dev/null || true
+  FOUND=$((FOUND + 1))
+  fh_notify_finding "$attrib" "$title" "$repo_name / $ref — $desc" "$repo_name" "$head_sha" "$rule" "medium"
+}
+
 while IFS='|' read -r c_id repo_name ref base_sha head_sha detector priority detail; do
   [[ -z "$c_id" ]] && continue
 
@@ -121,22 +137,47 @@ while IFS='|' read -r c_id repo_name ref base_sha head_sha detector priority det
   # so the two cannot drift apart.
   FORCE_PUSH=0
   HISTORY_REPLACED=0
+  BULK_PUSH=0
   COMPARE_CLASS=$(fh_classify_compare "$COMPARE_JSON")
 
-  # Handle 404: repo gone/private — confirms panic detectors (spec §5 D5)
-  if [[ "$COMPARE_CLASS" == "repo-gone" ]]; then
-    if [[ "$detector" == panic:* ]]; then
-      log "scan: [$c_id] 404 CONFIRMS panic ($detector) — $repo_name is gone"
-      sqlite3 "$FH_DB" "UPDATE candidates SET state='dead' WHERE id=$c_id;" 2>/dev/null || true
-      fh_attrib=$(fh_attrib_resolve "$repo_name" "" "$detector")
+  # Terminal states: the repo can no longer be fetched, so there is no diff to
+  # run detectors over and the candidate is finished either way. Each one is a
+  # different story about what happened to it after the push (spec §5 D5).
+  if [[ "$COMPARE_CLASS" == "repo-gone" || "$COMPARE_CLASS" == "takedown" \
+        || "$COMPARE_CLASS" == "repo-empty" ]]; then
+    sqlite3 "$FH_DB" "UPDATE candidates SET state='dead' WHERE id=$c_id;" 2>/dev/null || true
+    gone_rule=""; gone_title=""; gone_desc=""
+    case "$COMPARE_CLASS" in
+      repo-gone)
+        # Only meaningful when a panic detector queued it: a repo that is simply
+        # missing is unremarkable on its own.
+        if [[ "$detector" == panic:* ]]; then
+          gone_rule="$detector"
+          gone_title="ghprowl-fh: CONFIRMED PANIC"
+          gone_desc="repo is GONE after push (panic confirmed)"
+        fi ;;
+      takedown)
+        # Legal takedown is newsworthy regardless of which detector queued it.
+        gone_rule="panic:takedown"
+        gone_title="ghprowl-fh: TAKEDOWN"
+        gone_desc="repo access BLOCKED for legal reasons after push" ;;
+      repo-empty)
+        # Every candidate came from a PushEvent, so an empty repo means the
+        # history was wiped, not that it was never populated.
+        gone_rule="panic:repo-emptied"
+        gone_title="ghprowl-fh: REPO EMPTIED"
+        gone_desc="repo EMPTIED after push (history wiped)" ;;
+    esac
+    if [[ -n "$gone_rule" ]]; then
+      log "scan: [$c_id] ${COMPARE_CLASS} — $repo_name ($gone_rule)"
+      fh_attrib=$(fh_attrib_resolve "$repo_name" "" "$gone_rule")
       sqlite3 "$FH_DB" \
         "INSERT OR IGNORE INTO findings(candidate_id,repo_name,commit_sha,file_path,rule,secret_hash,severity,attribution,validated,created_ts)
-         VALUES($c_id,'$repo_name','','','${detector}','$(fh_sha256 "${repo_name}-repo-gone-${NOW}")','high','${fh_attrib}','no',$NOW);" 2>/dev/null || true
+         VALUES($c_id,'$repo_name','','','${gone_rule}','$(fh_sha256 "${repo_name}-${gone_rule}-${NOW}")','high','${fh_attrib}','no',$NOW);" 2>/dev/null || true
       FOUND=$((FOUND + 1))
-      fh_notify_finding "$fh_attrib" "ghprowl-fh: CONFIRMED PANIC" "$repo_name — repo is GONE after push (panic confirmed)" "$repo_name" "" "$detector" "high"
+      fh_notify_finding "$fh_attrib" "$gone_title" "$repo_name — $gone_desc" "$repo_name" "" "$gone_rule" "high"
     else
-      log "scan: [$c_id] 404 — repo gone, marking dead"
-      sqlite3 "$FH_DB" "UPDATE candidates SET state='dead' WHERE id=$c_id;" 2>/dev/null || true
+      log "scan: [$c_id] ${COMPARE_CLASS} — marking dead"
     fi
     continue
   fi
@@ -198,6 +239,19 @@ while IFS='|' read -r c_id repo_name ref base_sha head_sha detector priority det
   if [[ "$COMPARE_CLASS" == "diverged" ]]; then
     FORCE_PUSH=1
     log "scan: [$c_id] force-push CONFIRMED (compare status=diverged) — deferring; only fires with co-occurring hit"
+  fi
+
+  # total_commits already rides along in the response we just paid for. An
+  # unusually large single push is the shape of a bulk import — someone moving an
+  # internal repo into a public one in one shot. In a 119-response sample of this
+  # candidate population the maximum was 8, so the default threshold sits far
+  # above normal traffic; it is deferred to co-occurrence regardless, since a big
+  # push on its own is just a big push.
+  COMMIT_COUNT=$(echo "$COMPARE_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin).get('total_commits') or 0)" 2>/dev/null || echo 0)
+  [[ "$COMMIT_COUNT" =~ ^[0-9]+$ ]] || COMMIT_COUNT=0
+  if (( COMMIT_COUNT >= ${GP_FH_BULK_COMMIT_THRESHOLD:-100} )); then
+    BULK_PUSH=1
+    log "scan: [$c_id] bulk push ($COMMIT_COUNT commits) — deferring; only fires with co-occurring hit"
   fi
 
   # Extract file list and patches from the compare response
@@ -317,30 +371,30 @@ for f in data:
   # Clean up temp patches immediately — never persist raw content (C3, §5 D5)
   rm -rf "$PATCH_DIR" 2>/dev/null
 
-  # Deferred force-push finding: only fire when the candidate also had a
-  # filename or gitleaks hit — a force-push alone is routine, but a
-  # force-push on a repo that also tripped detectors suggests evidence
-  # scrubbing (spec §5 D5).
-  if (( FORCE_PUSH && CANDIDATE_OTHER_HITS > 0 )); then
-    # Separate rules so triage can tell the two apart: a diverged compare still
+  # Deferred structural findings. A structural signal describes what happened to
+  # the repository rather than what was in the diff, and on its own every one of
+  # them is routine: people force-push, rewrite history and land big imports all
+  # day. They only become interesting on a candidate where a detector ALSO fired,
+  # which reads as scrubbing rather than housekeeping. That gate is what keeps
+  # these from repeating the 138/day force-push flood (spec §5 D5).
+  if (( CANDIDATE_OTHER_HITS > 0 )); then
+    # Separate rules so triage can tell them apart: a diverged compare still
     # shares an ancestor, while a replaced history shares nothing and is the
     # stronger scrubbing signal.
     if (( HISTORY_REPLACED )); then
-      fp_rule="panic:history-replaced"
-      fp_title="ghprowl-fh: history replaced (with hits)"
-      fp_desc="history REPLACED (no common ancestor) with co-occurring detector hits"
-    else
-      fp_rule="panic:force-push"
-      fp_title="ghprowl-fh: force-push (with hits)"
-      fp_desc="force-push with co-occurring detector hits"
+      emit_structural_finding "panic:history-replaced" \
+        "ghprowl-fh: history replaced (with hits)" \
+        "history REPLACED (no common ancestor) with co-occurring detector hits"
+    elif (( FORCE_PUSH )); then
+      emit_structural_finding "panic:force-push" \
+        "ghprowl-fh: force-push (with hits)" \
+        "force-push with co-occurring detector hits"
     fi
-    log "scan: [$c_id] ${fp_rule} WITH co-occurring hits — creating finding"
-    fh_attrib=$(fh_attrib_resolve "$repo_name" "" "$fp_rule")
-    sqlite3 "$FH_DB" \
-      "INSERT OR IGNORE INTO findings(candidate_id,repo_name,commit_sha,file_path,rule,secret_hash,severity,attribution,validated,created_ts)
-       VALUES($c_id,'$repo_name','$head_sha','','${fp_rule}','$(fh_sha256 "${repo_name}:${fp_rule}:${head_sha}:${NOW}")','medium','${fh_attrib}','no',$NOW);" 2>/dev/null || true
-    FOUND=$((FOUND + 1))
-    fh_notify_finding "$fh_attrib" "$fp_title" "$repo_name / $ref — $fp_desc" "$repo_name" "$head_sha" "$fp_rule" "medium"
+    if (( BULK_PUSH )); then
+      emit_structural_finding "bulk:mass-commit" \
+        "ghprowl-fh: bulk push (with hits)" \
+        "bulk push of ${COMMIT_COUNT} commits with co-occurring detector hits"
+    fi
   fi
 
   # Mark candidate as scanned

@@ -347,18 +347,36 @@ fh_github_url(){
 #                     replaced outright, so the new head shares no commits with
 #                     the old. A stronger rewrite signal than status=diverged,
 #                     which still shares an ancestor.
+#   takedown          451 — access blocked for legal reasons (DMCA). A repo
+#                     pulled shortly after a push is a strong "something got
+#                     published that should not have been".
+#   repo-empty        409 — repository has no commits. Every candidate comes
+#                     from a PushEvent, so a now-empty repo means the history
+#                     was wiped rather than that it was never populated.
 #   diff-too-large    422 — GitHub declines to generate the diff. Never succeeds
 #                     on retry, so the candidate has to be retired, not requeued.
 #   error             anything else; safe to retry later.
 #   diverged          successful compare showing a force-push.
 #   ok                successful compare, nothing structural to report.
+#
+# takedown and repo-empty are wired from documented API behaviour rather than
+# observed traffic: neither appeared in a 240-response census. They are cheap to
+# carry, and even when the finding never fires they keep those responses out of
+# the retry loop that "No common ancestor" was stuck in.
+#
+# Order matters. "No common ancestor" is itself a 404 and must be tested before
+# the generic 404, and the sentinel '"error"' is tested last so a real API
+# message always wins over our own fetch-failure marker.
 fh_classify_compare(){
   local body="$1"
   case "$body" in
-    *'"Not Found"'*)        echo "repo-gone";      return ;;
     *'No common ancestor'*) echo "history-replaced"; return ;;
-    *'taking too long'*)    echo "diff-too-large"; return ;;
-    *'"error"'*)            echo "error";          return ;;
+    *'taking too long'*)    echo "diff-too-large";   return ;;
+    *'Git Repository is empty'*|*'"status":"409"'*) echo "repo-empty"; return ;;
+    *'Unavailable For Legal Reasons'*|*'access blocked'*|*'"status":"451"'*)
+                            echo "takedown";         return ;;
+    *'"Not Found"'*)        echo "repo-gone";        return ;;
+    *'"error"'*)            echo "error";            return ;;
   esac
   local st
   st=$(python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('status',''))" \
