@@ -165,9 +165,17 @@ for f in files:
 
   # ---- filename detector (spec §5 D5 step 1: cheapest first) -----------------
   CANDIDATE_OTHER_HITS=0
+  # The exclude pass suppresses the template/public half of a pattern that is
+  # otherwise correct: .env.example next to .env, id_rsa.pub next to id_rsa.
+  # POSIX ERE has no negative lookahead, so it has to be a second grep. The
+  # '^$' default is deliberate -- an empty GP_FH_FILE_EXCLUDE would otherwise
+  # match every filename and silently disable the whole detector.
+  FILE_EXCLUDE="${GP_FH_FILE_EXCLUDE:-^$}"
+  [[ -z "$FILE_EXCLUDE" ]] && FILE_EXCLUDE='^$'
   while IFS= read -r fname; do
     [[ -z "$fname" ]] && continue
-    if echo "$fname" | grep -qE "${GP_FH_FILE_PATTERNS}" 2>/dev/null; then
+    if echo "$fname" | grep -qE "${GP_FH_FILE_PATTERNS}" 2>/dev/null \
+       && ! echo "$fname" | grep -qiE "${FILE_EXCLUDE}" 2>/dev/null; then
       # A filename hit alone (no secret extracted) is a medium finding.
       # The CISA case would have fired here on file names alone. (spec §5 D5)
       matched_pattern=$(echo "$fname" | grep -oE "${GP_FH_FILE_PATTERNS}" | head -1)

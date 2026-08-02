@@ -37,7 +37,18 @@ setup_tmp_env(){
   export GP_FH_GITLEAKS="${GP_FH_GITLEAKS:-gitleaks}"
   export GP_FH_KEEP_RAW=0
   export GP_FH_NAME_PATTERNS="private internal confidential backup bak dump secret cred passwd password prod production archive export"
-  export GP_FH_FILE_PATTERNS='\.env$|credentials|\.pem$|id_rsa|\.pfx$|\.p12$|\.kdbx$|password|secret|token|\.npmrc$|\.pypirc$|\.aws/|\.ssh/|\.sql$|\.bak$|dump'
+  # Load the SHIPPED filename rule instead of a hardcoded copy. A duplicate here
+  # goes stale silently: this file still asserted the pre-2026-07-31 pattern set
+  # (credentials|password|secret|dump) long after those were removed for causing
+  # 3,054 false positives, and the tests stayed green because they graded the
+  # copy rather than what ships.
+  _fh_tpl="$HOME/.ghprowl/firehose/_template/config.env"
+  if [[ -f "$_fh_tpl" ]]; then
+    eval "$(grep -E "^GP_FH_FILE_(PATTERNS|EXCLUDE)=" "$_fh_tpl")"
+  else
+    echo "selftest: cannot find shipped config template at $_fh_tpl" >&2; exit 1
+  fi
+  export GP_FH_FILE_PATTERNS GP_FH_FILE_EXCLUDE
   export GP_FH_ATTRIB_SOURCES="extra"
   export GP_FH_ATTRIB_ENGAGEMENT_DIR=""
 
@@ -257,25 +268,47 @@ else
   fail "T7b" "expected 0, got $EXFIL_CLEAN"
 fi
 
-# --- T8: filename detector fires on .env and credentials, not README ---------
+# --- T8: filename detector fires on secret material, not its harmless twin ----
 echo "--- T8: filename detector (offline test)"
-# Simulate the filename detection logic directly
-TEST_ENV="test.env"; TEST_CREDS="config/credentials.yml"; TEST_README="README.md"
-# The pattern is grep -E, test it directly
-if echo "$TEST_ENV" | grep -qE "${GP_FH_FILE_PATTERNS}"; then
-  pass "T8a: .env matches filename detector"
+# Mirrors the live detector in fh-scan.sh: a pattern hit AND no exclude hit.
+fh_fname_fires() {
+  echo "$1" | grep -qE "${GP_FH_FILE_PATTERNS}" 2>/dev/null \
+    && ! echo "$1" | grep -qiE "${GP_FH_FILE_EXCLUDE:-^$}" 2>/dev/null
+}
+
+# Must fire: real secret material, including the dotenv variants and non-RSA key
+# types the pre-2026-08-02 rule missed entirely.
+for f in ".env" ".env.local" ".env.production" "app/.env.staging" \
+         "id_rsa" "id_ed25519" "id_ecdsa" "server.key" "cert.pem" \
+         ".pgpass" ".netrc" ".git-credentials" ".kube/config" \
+         "terraform.tfstate" ".bash_history" "vault.kdbx" "db.bak"; do
+  if fh_fname_fires "$f"; then
+    pass "T8-hit: $f matches filename detector"
+  else
+    fail "T8-hit" "$f should match GP_FH_FILE_PATTERNS"
+  fi
+done
+
+# Must NOT fire: deliberately-committed templates, the public half of a keypair,
+# and ordinary source. Every dotenv file in a 4,087-file sample of live pushes
+# was a template, so the exclude pass is what keeps the .env rule usable.
+for f in ".env.example" ".env.reference" ".env.sample" "frontend/.env.example" \
+         "id_rsa.pub" "id_ed25519.pub" "cert.crt" "cert.csr" \
+         "test/fixtures/id_rsa" "README.md" "main.go" "bundle.js.map" \
+         "environment.ts" "config.environment"; do
+  if ! fh_fname_fires "$f"; then
+    pass "T8-miss: $f correctly ignored"
+  else
+    fail "T8-miss" "$f should NOT match (template, public key half, or ordinary source)"
+  fi
+done
+
+# The exclude expression must never be empty: an empty ERE matches every string,
+# which would silently disable the whole filename detector rather than the filter.
+if [[ -n "${GP_FH_FILE_EXCLUDE:-}" ]]; then
+  pass "T8-guard: GP_FH_FILE_EXCLUDE is non-empty"
 else
-  fail "T8a" ".env should match GP_FH_FILE_PATTERNS"
-fi
-if echo "$TEST_CREDS" | grep -qE "${GP_FH_FILE_PATTERNS}"; then
-  pass "T8b: credentials.yml matches filename detector"
-else
-  fail "T8b" "credentials.yml should match GP_FH_FILE_PATTERNS"
-fi
-if ! echo "$TEST_README" | grep -qE "${GP_FH_FILE_PATTERNS}"; then
-  pass "T8c: README.md does NOT match filename detector"
-else
-  fail "T8c" "README.md should not match"
+  fail "T8-guard" "GP_FH_FILE_EXCLUDE is empty; detector would match nothing"
 fi
 
 # --- T9: findings store sha256(secret), never plaintext ----------------------
