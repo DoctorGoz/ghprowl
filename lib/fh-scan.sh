@@ -117,8 +117,14 @@ while IFS='|' read -r c_id repo_name ref base_sha head_sha detector priority det
   fh_budget_spend 1 "$COMPARE_ENDPOINT"
   BUDGET_SPENT=$((BUDGET_SPENT + 1))
 
+  # One classifier, shared with the selftest (fh_classify_compare in fh-lib.sh),
+  # so the two cannot drift apart.
+  FORCE_PUSH=0
+  HISTORY_REPLACED=0
+  COMPARE_CLASS=$(fh_classify_compare "$COMPARE_JSON")
+
   # Handle 404: repo gone/private — confirms panic detectors (spec §5 D5)
-  if echo "$COMPARE_JSON" | grep -q '"Not Found"'; then
+  if [[ "$COMPARE_CLASS" == "repo-gone" ]]; then
     if [[ "$detector" == panic:* ]]; then
       log "scan: [$c_id] 404 CONFIRMS panic ($detector) — $repo_name is gone"
       sqlite3 "$FH_DB" "UPDATE candidates SET state='dead' WHERE id=$c_id;" 2>/dev/null || true
@@ -135,20 +141,61 @@ while IFS='|' read -r c_id repo_name ref base_sha head_sha detector priority det
     continue
   fi
 
+  # "No common ancestor" is also an HTTP 404, but it means something completely
+  # different from a missing repo: the branch's history was REPLACED, so the new
+  # head shares no commits at all with the old one. That is a stronger rewrite
+  # signal than compare's own status=diverged (which still shares an ancestor),
+  # and it is the canonical response to pushing a secret by accident — nuke the
+  # history and force-push over it.
+  #
+  # These were previously misread as generic errors because the 404 branch above
+  # greps for the literal message "Not Found". They then sat in 'queued' and were
+  # re-fetched every tick forever: 119 of the 120 oldest queued candidates were
+  # this case, burning roughly 8,600 API calls a day.
+  #
+  # A compare cannot return files in this state, so fall back to the head commit,
+  # which survives the rewrite. That keeps the detectors running and lets the
+  # co-occurrence rule below stay the thing that decides whether to report.
+  if [[ "$COMPARE_CLASS" == "history-replaced" ]]; then
+    HISTORY_REPLACED=1
+    FORCE_PUSH=1
+    log "scan: [$c_id] history REPLACED (no common ancestor) — refetching head commit"
+    if ! fh_budget_can_spend 1; then
+      log "scan: [$c_id] budget exhausted before fallback — leaving queued"
+      continue
+    fi
+    COMPARE_JSON=$(gh api "/repos/$repo_name/commits/$head_sha" -q '.' 2>/dev/null || echo '{"error":"fetch-failed"}')
+    fh_budget_spend 1 "commit-fallback"
+    BUDGET_SPENT=$((BUDGET_SPENT + 1))
+    COMPARE_CLASS=$(fh_classify_compare "$COMPARE_JSON")
+    if [[ "$COMPARE_CLASS" == "repo-gone" || "$COMPARE_CLASS" == "error" ]]; then
+      log "scan: [$c_id] head commit unreachable after rewrite — retiring candidate"
+      sqlite3 "$FH_DB" "UPDATE candidates SET state='dead' WHERE id=$c_id;" 2>/dev/null || true
+      continue
+    fi
+  fi
+
+  # A diff GitHub refuses to generate will never succeed on a retry, so retiring
+  # the candidate is the only thing that stops it re-fetching every tick.
+  if [[ "$COMPARE_CLASS" == "diff-too-large" ]]; then
+    log "scan: [$c_id] diff too large for the API — retiring candidate"
+    sqlite3 "$FH_DB" "UPDATE candidates SET state='dead' WHERE id=$c_id;" 2>/dev/null || true
+    continue
+  fi
+
   # Check for API errors — leave candidate queued for retry
-  if echo "$COMPARE_JSON" | grep -q '"error"'; then
+  if [[ "$COMPARE_CLASS" == "error" ]]; then
     log "scan: [$c_id] API error — skipping, remains queued"
     continue
   fi
 
   FETCHED=$((FETCHED + 1))
 
-  # The compare endpoint returns status: "diverged" for force-pushes — this is
-  # the authoritative signal, unlike the ingest-time heuristic which was removed
-  # (GH Archive intra-hour ordering is not strict; produced ~79K false positives).
-  COMPARE_STATUS=$(echo "$COMPARE_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('status',''))" 2>/dev/null || echo '')
-  FORCE_PUSH=0
-  if [[ "$COMPARE_STATUS" == "diverged" ]]; then
+  # status: "diverged" is compare's own force-push signal, and unlike the
+  # ingest-time heuristic that was removed (GH Archive intra-hour ordering is not
+  # strict; ~79K false positives) it is authoritative. The commit fallback above
+  # carries no status field, which is fine: it only runs once FORCE_PUSH is set.
+  if [[ "$COMPARE_CLASS" == "diverged" ]]; then
     FORCE_PUSH=1
     log "scan: [$c_id] force-push CONFIRMED (compare status=diverged) — deferring; only fires with co-occurring hit"
   fi
@@ -275,13 +322,25 @@ for f in data:
   # force-push on a repo that also tripped detectors suggests evidence
   # scrubbing (spec §5 D5).
   if (( FORCE_PUSH && CANDIDATE_OTHER_HITS > 0 )); then
-    log "scan: [$c_id] force-push WITH co-occurring hits — creating finding"
-    fh_attrib=$(fh_attrib_resolve "$repo_name" "" "panic:force-push")
+    # Separate rules so triage can tell the two apart: a diverged compare still
+    # shares an ancestor, while a replaced history shares nothing and is the
+    # stronger scrubbing signal.
+    if (( HISTORY_REPLACED )); then
+      fp_rule="panic:history-replaced"
+      fp_title="ghprowl-fh: history replaced (with hits)"
+      fp_desc="history REPLACED (no common ancestor) with co-occurring detector hits"
+    else
+      fp_rule="panic:force-push"
+      fp_title="ghprowl-fh: force-push (with hits)"
+      fp_desc="force-push with co-occurring detector hits"
+    fi
+    log "scan: [$c_id] ${fp_rule} WITH co-occurring hits — creating finding"
+    fh_attrib=$(fh_attrib_resolve "$repo_name" "" "$fp_rule")
     sqlite3 "$FH_DB" \
       "INSERT OR IGNORE INTO findings(candidate_id,repo_name,commit_sha,file_path,rule,secret_hash,severity,attribution,validated,created_ts)
-       VALUES($c_id,'$repo_name','$head_sha','','panic:force-push','$(fh_sha256 "${repo_name}:force-push:${head_sha}:${NOW}")','medium','${fh_attrib}','no',$NOW);" 2>/dev/null || true
+       VALUES($c_id,'$repo_name','$head_sha','','${fp_rule}','$(fh_sha256 "${repo_name}:${fp_rule}:${head_sha}:${NOW}")','medium','${fh_attrib}','no',$NOW);" 2>/dev/null || true
     FOUND=$((FOUND + 1))
-    fh_notify_finding "$fh_attrib" "ghprowl-fh: force-push (with hits)" "$repo_name / $ref — force-push with co-occurring detector hits" "$repo_name" "$head_sha" "panic:force-push" "medium"
+    fh_notify_finding "$fh_attrib" "$fp_title" "$repo_name / $ref — $fp_desc" "$repo_name" "$head_sha" "$fp_rule" "medium"
   fi
 
   # Mark candidate as scanned

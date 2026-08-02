@@ -331,6 +331,41 @@ fh_github_url(){
   fi
 }
 
+# Classify a compare (or commit-fallback) response body into one token.
+#
+# This lives here rather than inline in fh-scan.sh so the scanner and the
+# selftest grade the same implementation. A duplicated copy is how the filename
+# rule silently regressed: the test kept asserting a pattern set that had been
+# removed from the shipped config months earlier.
+#
+# The subtlety worth preserving: GitHub answers HTTP 404 for two unrelated
+# conditions, and only the message body separates them.
+#
+#   repo-gone         404 "Not Found" — repo deleted or went private. Confirms
+#                     a panic candidate.
+#   history-replaced  404 "No common ancestor" — the branch's history was
+#                     replaced outright, so the new head shares no commits with
+#                     the old. A stronger rewrite signal than status=diverged,
+#                     which still shares an ancestor.
+#   diff-too-large    422 — GitHub declines to generate the diff. Never succeeds
+#                     on retry, so the candidate has to be retired, not requeued.
+#   error             anything else; safe to retry later.
+#   diverged          successful compare showing a force-push.
+#   ok                successful compare, nothing structural to report.
+fh_classify_compare(){
+  local body="$1"
+  case "$body" in
+    *'"Not Found"'*)        echo "repo-gone";      return ;;
+    *'No common ancestor'*) echo "history-replaced"; return ;;
+    *'taking too long'*)    echo "diff-too-large"; return ;;
+    *'"error"'*)            echo "error";          return ;;
+  esac
+  local st
+  st=$(python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('status',''))" \
+       <<< "$body" 2>/dev/null || echo '')
+  if [[ "$st" == "diverged" ]]; then echo "diverged"; else echo "ok"; fi
+}
+
 # Send a finding notification. Two tiers:
 #
 #   Tier 1 (in-scope): ALWAYS notify to the attributed target's ntfy topic.

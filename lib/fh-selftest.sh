@@ -311,6 +311,46 @@ else
   fail "T8-guard" "GP_FH_FILE_EXCLUDE is empty; detector would match nothing"
 fi
 
+# --- T8d: compare-response classification ------------------------------------
+# Grades fh_classify_compare directly rather than a copy of it. GitHub answers
+# HTTP 404 for both a deleted repo and a replaced history, and only the message
+# separates them; conflating the two is what left 119 of the 120 oldest queued
+# candidates re-fetching forever at roughly 8,600 API calls a day.
+echo "--- T8d: compare-response classification"
+classify_is() {                              # classify_is <expected> <body>
+  local want="$1" body="$2" got
+  got=$(fh_classify_compare "$body")
+  if [[ "$got" == "$want" ]]; then
+    pass "T8d: '$want' <- ${body:0:44}"
+  else
+    fail "T8d" "expected '$want', got '$got' for: ${body:0:60}"
+  fi
+}
+
+classify_is repo-gone        '{"message":"Not Found","status":"404"}'
+classify_is history-replaced '{"message":"No common ancestor between abc123 and def456.","status":"404"}'
+classify_is diff-too-large   '{"message":"Server Error: Sorry, this diff is taking too long to generate.","status":"422"}'
+classify_is error            '{"error":"fetch-failed"}'
+classify_is diverged         '{"status":"diverged","total_commits":8,"files":[]}'
+classify_is ok               '{"status":"ahead","total_commits":1,"files":[]}'
+classify_is ok               '{"status":"identical","total_commits":0,"files":[]}'
+# The commit fallback response has no status field but is a valid payload.
+classify_is ok               '{"sha":"abc123","files":[{"filename":"a.txt"}]}'
+
+# A replaced history must NOT be classified as a plain repo-gone or a generic
+# error -- those are the two misreads that caused the retry loop.
+REPLACED='{"message":"No common ancestor between abc123 and def456.","status":"404"}'
+if [[ "$(fh_classify_compare "$REPLACED")" != "repo-gone" ]]; then
+  pass "T8d-guard: replaced history is not misread as repo-gone"
+else
+  fail "T8d-guard" "replaced history misclassified as repo-gone"
+fi
+if [[ "$(fh_classify_compare "$REPLACED")" != "error" ]]; then
+  pass "T8d-guard: replaced history is not misread as a retryable error"
+else
+  fail "T8d-guard" "replaced history misclassified as error (infinite retry)"
+fi
+
 # --- T9: findings store sha256(secret), never plaintext ----------------------
 echo "--- T9: secret hashing"
 SECRET="sk-abc123verysecretkey"
