@@ -255,20 +255,43 @@ GET /repos/{owner}/{repo}/compare/{base}...{head}
   needed to scan content
 
 Order of work per candidate, cheapest first:
-1. **Filename detector** on `files[].filename` against `GP_FH_FILE_PATTERNS`. Default:
-   `\.env`, `credentials`, `\.pem$`, `id_rsa`, `\.pfx$`, `\.p12$`, `\.kdbx$`, `password`, `secret`,
-   `token`, `\.npmrc$`, `\.pypirc$`, `\.aws/`, `\.ssh/`, `\.sql$`, `\.bak$`, `dump`.
-   A filename hit alone is a `medium` finding even with no secret extracted — the CISA case would
-   have fired here on file names alone.
+1. **Filename detector** on `files[].filename` against `GP_FH_FILE_PATTERNS`, then suppressed by
+   `GP_FH_FILE_EXCLUDE`. The bar is *the filename alone is the news*: dotenv variants, private keys,
+   keystores, `.netrc`/`.pgpass`/`.htpasswd`, cloud CLI credential files, Terraform state, shell
+   history. A filename hit alone is a `medium` finding even with no secret extracted — the CISA case
+   would have fired here on file names alone. See §13 for why the original bare-word patterns
+   (`credentials`, `password`, `secret`, `token`, `dump`) had to be removed, and why the exclusion
+   pass is mandatory rather than optional.
 2. **gitleaks** on the concatenated patches, written to a tempfile under
    `firehose/tmp/` and deleted immediately after. Never persist raw patch content.
 3. Record findings. **Store `sha256(secret)`, never the secret itself.** The hash is enough for
    dedup and for the operator to confirm a match by hand; storing plaintext secrets creates a
    secondary breach on this host.
 
-On 404 (repo gone) with a `panic:*` detector, the panic is *confirmed* — mark the candidate
-`dead` but raise the finding severity, because a deleted repo means the dangling-commit path is now
-the only route and the leak is more likely real.
+**Response classification.** The same call also reports what happened to the repository, which is
+evidence of a different kind from the diff contents. One classifier (`fh_classify_compare`) owns this
+so the scanner and the selftest cannot drift apart:
+
+| Class | Response | Handling |
+|---|---|---|
+| `repo-gone` | 404 `Not Found` | Confirms a `panic:*` candidate at `high`; retire either way. |
+| `history-replaced` | 404 `No common ancestor` | History replaced outright. Sets the force-push signal, then re-fetches the head commit so detectors can still run. |
+| `takedown` | 451 | Legal takedown after a push. Reported regardless of which detector queued it. |
+| `repo-empty` | 409 | Repository wiped; every candidate came from a push, so it had commits once. |
+| `diff-too-large` | 422 | GitHub declines to generate the diff. Never succeeds on retry, so retire rather than requeue. |
+| `diverged` | `status: diverged` | Force-push over a shared ancestor. |
+| `ok` | anything else valid | Nothing structural to report. |
+
+**GitHub answers 404 for two unrelated conditions and only the message separates them.** Keying on
+the literal string `Not Found` misfiled every `No common ancestor` as a generic retryable error; see
+§13.
+
+**Deferral.** Structural signals (`panic:force-push`, `panic:history-replaced`, `bulk:mass-commit`)
+report **only when a content detector also fired on the same candidate**. Alone they are routine —
+people force-push, rewrite history and land large imports constantly. A force-push is housekeeping; a
+force-push over a commit that just added a `.env` is scrubbing. The terminal classes (`repo-gone`,
+`takedown`, `repo-empty`) cannot be gated this way because there is no diff left to detect on, so
+they stand alone at `high`.
 
 ## 6. Attribution — the reason this lives in ghprowl
 
@@ -455,3 +478,64 @@ Explicitly do not build these. They are the next version's work.
 5. `git status` is clean of operator data; `_template.config.env` contains placeholders only.
 6. No `git clone`, no `trufflehog`, no validation call anywhere in the diff.
 7. Existing `lib/*.sh` files are unmodified except for the `bin/ghprowl` dispatch registration.
+
+---
+
+## 13. Revisions after first contact with production
+
+The spec above is the design as written. These are the places production disagreed with it, kept here
+because in each case the correction is the interesting part.
+
+### Bare-word filename patterns are unusable (2026-07-31)
+
+The v1 default included `credentials`, `password`, `secret`, `token` and `dump` as **substrings**.
+They matched ordinary application files — `passwordreset.jsp`, `forgotcredentials.jsp`,
+`mirror-credentials.js`, Kubernetes `secrets/` templates — and `dump` alone matched anything with
+"dump" in the name. Result: **3,193 findings in the first 24 hours, all false positives**, 3,054 of
+them from the filename detector. Removed. Content-level detection is gitleaks' job and runs on the
+same patch moments later.
+
+The revised bar is *the filename alone is the news*. It follows that certificates stay out: `.crt`,
+`.cer`, `.csr` and `.der` are the public half of a keypair.
+
+### Attribution must ignore `env-var` markers (2026-07-31)
+
+Targeted markers and firehose attribution are different requirements (§6), and `env-var` markers are
+where that bites. Generic names like `PASSWORD` or `API_KEY` are useful in code search, where they sit
+beside a target's own identifiers, but as standalone substrings they attributed unrelated repositories
+to real programs. `fh_attrib_build` now skips `kind=env-var`.
+
+### Force-push alone is not a finding (2026-07-31)
+
+Reporting every `status: diverged` produced ~138 findings a day of routine activity. Force-push became
+a **deferred** signal, reported only alongside a content hit on the same candidate. Every structural
+signal added since inherits that gate.
+
+### The 404 that was not a missing repo (2026-08-02)
+
+The original handling grepped for the literal message `Not Found`. GitHub also returns 404 with
+`No common ancestor between <sha> and <sha>`, which means something entirely different: the branch's
+history was **replaced**, so the new head shares no commits with the old. Those fell through to the
+generic error branch, stayed `queued`, and were re-fetched every tick indefinitely.
+
+A census of the 120 oldest queued candidates found **119 were exactly this case** — the queue had
+grown past 25,000 and was consuming roughly 8,600 API calls a day, about 60% of the scan budget.
+
+The signal being discarded was the good one. A replaced history is a *stronger* rewrite indicator than
+`status: diverged`, which still shares an ancestor, and it is the canonical response to having just
+pushed a secret. Because a compare cannot return files in that state, the fix re-fetches the head
+commit — which survives the rewrite — so the detectors still run and the deferral gate still applies.
+Two calls once, instead of one call forever.
+
+Classification moved into `fh_classify_compare` in `fh-lib.sh` at the same time, so the scanner and
+the selftest grade a single implementation.
+
+### The selftest was grading a copy (2026-08-02)
+
+`fh-selftest.sh` hardcoded its own `GP_FH_FILE_PATTERNS` and asserted that `credentials.yml` should
+match — months after those patterns were removed from the shipped config for causing the flood above.
+It stayed green throughout, because it was testing its private duplicate rather than what ships. It
+now loads the rule from `firehose/_template/config.env`.
+
+This is the failure mode that also hid the 404 bug: logic that exists twice will be verified in the
+copy that does not run. Anything a test needs to grade belongs in `fh-lib.sh`, called by both.
