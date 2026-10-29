@@ -28,7 +28,7 @@ log(){
 notify(){ # title  message  (heads-up only; never the token itself)
   local topic="${GP_NTFY_TOPIC:-}"
   [[ -z "$topic" || "$topic" == CHANGEME* ]] && return 0
-  curl -s -m 10 -H "Title: $1" -H "Priority: urgent" -H "Tags: rotating_light" \
+  curl -4 -s -m 10 -H "Title: $1" -H "Priority: urgent" -H "Tags: rotating_light" \
        -d "$2" "https://ntfy.sh/$topic" >/dev/null 2>&1 || true
 }
 

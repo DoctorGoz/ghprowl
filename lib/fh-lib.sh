@@ -422,7 +422,7 @@ $url"
     if [[ -f "$cfg" ]]; then
       local topic; topic=$(sed -n 's/^GP_NTFY_TOPIC="\(.*\)"$/\1/p' "$cfg")
       if [[ -n "$topic" && "$topic" != CHANGEME* ]]; then
-        curl -s -m 10 -H "Title: $title" -H "Priority: urgent" -H "Tags: rotating_light" \
+        curl -4 -s -m 10 -H "Title: $title" -H "Priority: urgent" -H "Tags: rotating_light" \
              -H "Click: $url" -d "$full_msg" "https://ntfy.sh/$topic" >/dev/null 2>&1 || true
       fi
     fi
@@ -454,7 +454,7 @@ $url"
     fi
 
     if (( should_alert )); then
-      curl -s -m 10 -H "Title: $title" -H "Priority: high" -H "Tags: $tag" \
+      curl -4 -s -m 10 -H "Title: $title" -H "Priority: high" -H "Tags: $tag" \
            -H "Click: $url" -d "$full_msg" "https://ntfy.sh/$universal_topic" >/dev/null 2>&1 || true
     fi
   fi
